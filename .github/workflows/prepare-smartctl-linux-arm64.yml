@@ -1,0 +1,99 @@
+name: Prepare smartctl 7.5 (Linux arm64)
+
+# Run manually by a maintainer when smartmontools needs to be updated.
+# Creates / updates the GitHub Release tag tools/smartctl-7.5-linux-arm64 with a
+# tar.gz containing just the smartctl binary, built from source for aarch64.
+# Target: 64-bit Raspberry Pi OS (Bookworm+) and arm64 Ubuntu 22.04+.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/prepare-smartctl-linux-arm64.yml'
+
+permissions:
+  contents: write   # needed to create releases and upload assets
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build smartctl 7.5 from source (glibc 2.35 / Ubuntu 22.04 arm64 target)
+        # Native arm64 runner, so ubuntu:22.04 resolves to the arm64 image.
+        # glibc 2.35 is older than Raspberry Pi OS Bookworm (2.36) and Trixie (2.41),
+        # so the binary runs on both as well as on arm64 Ubuntu 22.04+.
+        run: |
+          docker run --rm -v "$PWD/staging:/out" ubuntu:22.04 bash -c '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y --no-install-recommends \
+              build-essential curl ca-certificates libcap-ng-dev
+
+            curl -fsSL -o /tmp/smartmontools.tar.gz \
+              "https://downloads.sourceforge.net/project/smartmontools/smartmontools/7.5/smartmontools-7.5.tar.gz"
+
+            tar -xzf /tmp/smartmontools.tar.gz -C /tmp
+            cd /tmp/smartmontools-7.5
+
+            # Disable systemd journal integration to keep dependencies minimal
+            ./configure \
+              --prefix=/usr \
+              --without-systemdsystemunitdir \
+              --without-libsystemd \
+              CXXFLAGS="-O2"
+
+            make -j$(nproc) smartctl
+
+            mkdir -p /out/smartctl
+            cp smartctl /out/smartctl/smartctl
+            chmod 755 /out/smartctl/smartctl
+            echo "Built: $(/out/smartctl/smartctl --version | head -1)"
+          '
+
+      - name: Verify binary
+        run: |
+          file staging/smartctl/smartctl
+          file staging/smartctl/smartctl | grep -q 'ARM aarch64' || { echo "::error::smartctl is not an aarch64 binary"; exit 1; }
+          staging/smartctl/smartctl --version || true   # exits non-zero without root, that is expected
+
+      - name: Verify on Raspberry Pi OS userland (Debian arm64)
+        run: |
+          for DIST in bookworm trixie; do
+            echo "=== debian:${DIST} ==="
+            docker run --rm -v "$PWD/staging:/in:ro" "debian:${DIST}" bash -c '
+              set -e
+              ldd /in/smartctl/smartctl
+              if ldd /in/smartctl/smartctl | grep -q "not found"; then exit 1; fi
+              /in/smartctl/smartctl --version | head -1
+            '
+          done
+
+      - name: Package as tar.gz
+        run: |
+          tar -czf smartctl-7.5-linux-arm64.tar.gz -C staging smartctl
+          sha256sum smartctl-7.5-linux-arm64.tar.gz | tee smartctl-7.5-linux-arm64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Delete the tag/release if it already exists so we can re-run cleanly.
+          gh release delete tools/smartctl-7.5-linux-arm64 --yes --cleanup-tag 2>/dev/null || true
+
+          gh release create tools/smartctl-7.5-linux-arm64 \
+            --title "smartctl 7.5 (Linux arm64)" \
+            --notes "smartctl binary built from the official smartmontools 7.5 source tarball.
+
+          **Source:** smartmontools-7.5.tar.gz (SourceForge), built in ubuntu:22.04 arm64
+          **Arch:** aarch64 (arm64)
+          **Linked against:** glibc 2.35+ / libstdc++ / libcap-ng
+          **Verified on:** debian:bookworm and debian:trixie arm64 (Raspberry Pi OS 64-bit userland)
+
+          SHA-256 of the tar.gz is in the accompanying .sha256 file." \
+            smartctl-7.5-linux-arm64.tar.gz \
+            smartctl-7.5-linux-arm64.tar.gz.sha256
