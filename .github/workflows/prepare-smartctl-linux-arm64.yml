@@ -10,23 +10,31 @@ on:
     paths:
       - '.github/workflows/prepare-smartctl-linux-arm64.yml'
 
+# Read-only by default; only the dispatch-gated publish job gets write access.
 permissions:
-  contents: write   # needed to create releases and upload assets
+  contents: read
+
+env:
+  SMARTMONTOOLS_VERSION: '7.5'
+  # SHA-256 of the official smartmontools-7.5.tar.gz release (SourceForge).
+  # Update together with SMARTMONTOOLS_VERSION.
+  SMARTMONTOOLS_SHA256: '690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e'
+  ASSET: smartctl-7.5-linux-arm64
+  TAG: tools/smartctl-7.5-linux-arm64
 
 jobs:
-  prepare:
+  build:
     runs-on: ubuntu-24.04-arm
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Build smartctl 7.5 from source (glibc 2.35 / Ubuntu 22.04 arm64 target)
+      - name: Build smartctl from source (glibc 2.35 / Ubuntu 22.04 arm64 target)
         # Native arm64 runner, so ubuntu:22.04 resolves to the arm64 image.
         # glibc 2.35 is older than Raspberry Pi OS Bookworm (2.36) and Trixie (2.41),
         # so the binary runs on both as well as on arm64 Ubuntu 22.04+.
         run: |
-          docker run --rm -v "$PWD/staging:/out" ubuntu:22.04 bash -c '
+          docker run --rm -v "$PWD/staging:/out" \
+            -e SMARTMONTOOLS_VERSION -e SMARTMONTOOLS_SHA256 \
+            ubuntu:22.04 bash -c '
             set -e
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
@@ -34,10 +42,11 @@ jobs:
               build-essential curl ca-certificates libcap-ng-dev
 
             curl -fsSL -o /tmp/smartmontools.tar.gz \
-              "https://downloads.sourceforge.net/project/smartmontools/smartmontools/7.5/smartmontools-7.5.tar.gz"
+              "https://downloads.sourceforge.net/project/smartmontools/smartmontools/${SMARTMONTOOLS_VERSION}/smartmontools-${SMARTMONTOOLS_VERSION}.tar.gz"
+            echo "${SMARTMONTOOLS_SHA256}  /tmp/smartmontools.tar.gz" | sha256sum -c -
 
             tar -xzf /tmp/smartmontools.tar.gz -C /tmp
-            cd /tmp/smartmontools-7.5
+            cd "/tmp/smartmontools-${SMARTMONTOOLS_VERSION}"
 
             # Disable systemd journal integration to keep dependencies minimal
             ./configure \
@@ -74,26 +83,50 @@ jobs:
 
       - name: Package as tar.gz
         run: |
-          tar -czf smartctl-7.5-linux-arm64.tar.gz -C staging smartctl
-          sha256sum smartctl-7.5-linux-arm64.tar.gz | tee smartctl-7.5-linux-arm64.tar.gz.sha256
+          tar -czf "${ASSET}.tar.gz" -C staging smartctl
+          sha256sum "${ASSET}.tar.gz" | tee "${ASSET}.tar.gz.sha256"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: |
+            ${{ env.ASSET }}.tar.gz
+            ${{ env.ASSET }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # needed to create releases and upload assets
+
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
 
       - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          sha256sum -c "${ASSET}.tar.gz.sha256"
+
           # Delete the tag/release if it already exists so we can re-run cleanly.
-          gh release delete tools/smartctl-7.5-linux-arm64 --yes --cleanup-tag 2>/dev/null || true
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
 
-          gh release create tools/smartctl-7.5-linux-arm64 \
-            --title "smartctl 7.5 (Linux arm64)" \
-            --notes "smartctl binary built from the official smartmontools 7.5 source tarball.
+          gh release create "$TAG" \
+            --title "smartctl ${SMARTMONTOOLS_VERSION} (Linux arm64)" \
+            --notes "smartctl binary built from the official smartmontools ${SMARTMONTOOLS_VERSION} source tarball.
 
-          **Source:** smartmontools-7.5.tar.gz (SourceForge), built in ubuntu:22.04 arm64
+          **Source:** smartmontools-${SMARTMONTOOLS_VERSION}.tar.gz (SourceForge, SHA-256 ${SMARTMONTOOLS_SHA256}), built in ubuntu:22.04 arm64
           **Arch:** aarch64 (arm64)
-          **Linked against:** glibc 2.35+ / libstdc++ / libcap-ng
+          **Linked against:** glibc 2.35+ / libstdc++
           **Verified on:** debian:bookworm and debian:trixie arm64 (Raspberry Pi OS 64-bit userland)
 
           SHA-256 of the tar.gz is in the accompanying .sha256 file." \
-            smartctl-7.5-linux-arm64.tar.gz \
-            smartctl-7.5-linux-arm64.tar.gz.sha256
+            "${ASSET}.tar.gz" \
+            "${ASSET}.tar.gz.sha256"
